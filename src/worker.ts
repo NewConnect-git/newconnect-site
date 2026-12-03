@@ -1,4 +1,4 @@
-import handler, { createScheduledHandler, PluginBridge } from "@emdash-cms/cloudflare/worker";
+import { EmDashWorker, PluginBridge } from "@emdash-cms/cloudflare/worker";
 
 export { PluginBridge };
 
@@ -57,13 +57,14 @@ async function purgeTags(tags: string[]): Promise<void> {
 	await cache?.purge?.({ tags });
 }
 
-export default {
-	...handler,
-	fetch(request, env, ctx) {
+// Cron can only purge cached pages through EmDashWorker's RPC method, so the
+// default export must stay a subclass of it. It also supplies `scheduled`.
+export default class extends EmDashWorker {
+	async fetch(request: Request): Promise<Response> {
 		const url = new URL(request.url);
 		// Once EMDASH_SITE_URL is set, send visitors on workers.dev, and on the
 		// bare domain when the site lives on www, to it.
-		const { EMDASH_SITE_URL: siteUrl } = env as { EMDASH_SITE_URL?: string };
+		const { EMDASH_SITE_URL: siteUrl } = this.env as { EMDASH_SITE_URL?: string };
 		const site = siteUrl ? new URL(siteUrl) : null;
 		const siteOrigin = site?.origin ?? null;
 		const bareHost = site?.hostname.replace(/^www\./, "");
@@ -84,17 +85,15 @@ export default {
 				},
 			});
 		}
-		return Promise.resolve(handler.fetch!(request, env, ctx)).then((response: Response) => {
-			if (request.method === "POST" && url.pathname.startsWith(SETUP_API) && response.ok) {
-				ctx.waitUntil(purgeTags(ALL_PAGE_TAGS).catch((error) => console.error("setup purge", error)));
-			}
-			// Upload, replace, edit or delete in the media library.
-			if (request.method !== "GET" && request.method !== "HEAD" && url.pathname.startsWith(MEDIA_PREFIX) && response.ok) {
-				ctx.waitUntil(purgeTags([MEDIA_TAG]).catch((error) => console.error("media purge", error)));
-			}
-			if (isCacheableMedia(request, url, response)) return cacheMediaAtEdge(response);
-			return keepErrorsOutOfCache(response);
-		});
-	},
-	scheduled: createScheduledHandler(),
-} satisfies ExportedHandler;
+		const response = await super.fetch(request);
+		if (request.method === "POST" && url.pathname.startsWith(SETUP_API) && response.ok) {
+			this.ctx.waitUntil(purgeTags(ALL_PAGE_TAGS).catch((error) => console.error("setup purge", error)));
+		}
+		// Upload, replace, edit or delete in the media library.
+		if (request.method !== "GET" && request.method !== "HEAD" && url.pathname.startsWith(MEDIA_PREFIX) && response.ok) {
+			this.ctx.waitUntil(purgeTags([MEDIA_TAG]).catch((error) => console.error("media purge", error)));
+		}
+		if (isCacheableMedia(request, url, response)) return cacheMediaAtEdge(response);
+		return keepErrorsOutOfCache(response);
+	}
+}
